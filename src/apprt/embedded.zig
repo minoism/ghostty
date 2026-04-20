@@ -15,6 +15,7 @@ const input = @import("../input.zig");
 const internal_os = @import("../os/main.zig");
 const renderer = @import("../renderer.zig");
 const terminal = @import("../terminal/main.zig");
+const termio = @import("../termio.zig");
 const CoreApp = @import("../App.zig");
 const CoreInspector = @import("../inspector/main.zig").Inspector;
 const CoreSurface = @import("../Surface.zig");
@@ -419,6 +420,28 @@ pub const Surface = struct {
     /// that getTitle works without the implementer needing to save it.
     title: ?[:0]const u8 = null,
 
+    /// Grove/headless-pty: when set, Ghostty skips spawning a subprocess
+    /// and instead forwards all outbound PTY traffic (key events, OSC
+    /// replies, queued writes) to `headless_write_cb`. Resize events go
+    /// to `headless_resize_cb`. Raw output bytes from the external PTY
+    /// are pushed in via `ghostty_surface_feed`.
+    headless_pty: bool = false,
+    headless_userdata: ?*anyopaque = null,
+    headless_write_cb: ?termio.Headless.WriteFn = null,
+    headless_resize_cb: ?termio.Headless.ResizeFn = null,
+
+    /// Called by core Surface.init to select the termio backend. Returns
+    /// null when headless mode is off; otherwise returns the headless
+    /// backend config assembled from the stored callbacks.
+    pub fn headlessConfig(self: *const Surface) ?termio.Headless.Config {
+        if (!self.headless_pty) return null;
+        return .{
+            .userdata = self.headless_userdata,
+            .write_cb = self.headless_write_cb,
+            .resize_cb = self.headless_resize_cb,
+        };
+    }
+
     /// Surface initialization options.
     pub const Options = extern struct {
         /// The platform that this surface is being initialized for and
@@ -460,6 +483,15 @@ pub const Surface = struct {
 
         /// Context for the new surface
         context: apprt.surface.NewSurfaceContext = .window,
+
+        /// Grove/headless-pty: see Surface.headless_pty. When true the
+        /// PTY and subprocess live outside Ghostty; `command`,
+        /// `working_directory`, `env_vars`, `initial_input`, and
+        /// `wait_after_command` are ignored.
+        headless_pty: bool = false,
+        headless_userdata: ?*anyopaque = null,
+        headless_write_cb: ?termio.Headless.WriteFn = null,
+        headless_resize_cb: ?termio.Headless.ResizeFn = null,
     };
 
     pub fn init(self: *Surface, app: *App, opts: Options) !void {
@@ -474,6 +506,10 @@ pub const Surface = struct {
             },
             .size = .{ .width = 800, .height = 600 },
             .cursor_pos = .{ .x = -1, .y = -1 },
+            .headless_pty = opts.headless_pty,
+            .headless_userdata = opts.headless_userdata,
+            .headless_write_cb = opts.headless_write_cb,
+            .headless_resize_cb = opts.headless_resize_cb,
         };
 
         // Add ourselves to the list of surfaces on the app.
@@ -483,6 +519,29 @@ pub const Surface = struct {
         // Shallow copy the config so that we can modify it.
         var config = try apprt.surface.newConfig(app.core_app, &app.config, opts.context);
         defer config.deinit();
+
+        // Grove/headless-pty: command/cwd/env/input only apply when
+        // Ghostty owns the subprocess. Skip them in headless mode.
+        if (opts.headless_pty) {
+            // Initialize our core surface directly; the embedder supplies
+            // bytes via ghostty_surface_feed and receives writes via the
+            // headless callbacks stored on self.
+            try self.core_surface.init(
+                app.core_app.alloc,
+                &config,
+                app.core_app,
+                app,
+                self,
+            );
+            errdefer self.core_surface.deinit();
+
+            if (opts.font_size != 0) {
+                var font_size = self.core_surface.font_size;
+                font_size.points = opts.font_size;
+                try self.core_surface.setFontSize(font_size);
+            }
+            return;
+        }
 
         // If we have a working directory from the options then we set it.
         if (opts.working_directory) |c_wd| {
@@ -1802,6 +1861,20 @@ pub const CAPI = struct {
         len: usize,
     ) void {
         surface.textCallback(ptr[0..len]);
+    }
+
+    /// Grove/headless-pty: push raw bytes into the terminal parser as if
+    /// they had just been read from a PTY. This is only valid when the
+    /// surface was created with `headless_pty = true`; in non-headless
+    /// mode it is a no-op (Ghostty owns its own PTY read loop).
+    export fn ghostty_surface_feed(
+        surface: *Surface,
+        ptr: [*]const u8,
+        len: usize,
+    ) void {
+        if (!surface.headless_pty) return;
+        if (len == 0) return;
+        surface.core_surface.io.processOutput(ptr[0..len]);
     }
 
     /// Set the preedit text for the surface. This is used for IME

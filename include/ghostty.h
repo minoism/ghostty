@@ -465,6 +465,13 @@ typedef enum {
   GHOSTTY_SURFACE_CONTEXT_SPLIT = 2,
 } ghostty_surface_context_e;
 
+typedef void (*ghostty_surface_headless_write_cb)(void* userdata,
+                                                  const char* data,
+                                                  size_t len);
+typedef void (*ghostty_surface_headless_resize_cb)(void* userdata,
+                                                   uint16_t cols,
+                                                   uint16_t rows);
+
 typedef struct {
   ghostty_platform_e platform_tag;
   ghostty_platform_u platform;
@@ -478,6 +485,20 @@ typedef struct {
   const char* initial_input;
   bool wait_after_command;
   ghostty_surface_context_e context;
+
+  // Grove/headless-pty: when true, Ghostty does not spawn a subprocess
+  // or open a PTY. All outbound PTY traffic (key events, OSC replies,
+  // queued writes) goes to headless_write_cb; resize events go to
+  // headless_resize_cb. The embedder feeds raw bytes from its own PTY
+  // owner via ghostty_surface_feed.
+  //
+  // When headless_pty is true, the following fields are ignored:
+  //   command, working_directory, env_vars, env_var_count,
+  //   initial_input, wait_after_command.
+  bool headless_pty;
+  void* headless_userdata;
+  ghostty_surface_headless_write_cb headless_write_cb;
+  ghostty_surface_headless_resize_cb headless_resize_cb;
 } ghostty_surface_config_s;
 
 typedef struct {
@@ -1124,6 +1145,11 @@ GHOSTTY_API bool ghostty_surface_key_is_binding(ghostty_surface_t,
                                                    ghostty_input_key_s,
                                                    ghostty_binding_flags_e*);
 GHOSTTY_API void ghostty_surface_text(ghostty_surface_t, const char*, uintptr_t);
+
+// Grove/headless-pty: feed raw bytes into the terminal parser. Only
+// valid when the surface was created with headless_pty = true. In
+// non-headless mode this is a no-op.
+GHOSTTY_API void ghostty_surface_feed(ghostty_surface_t, const char*, uintptr_t);
 GHOSTTY_API void ghostty_surface_preedit(ghostty_surface_t, const char*, uintptr_t);
 GHOSTTY_API bool ghostty_surface_mouse_captured(ghostty_surface_t);
 GHOSTTY_API bool ghostty_surface_mouse_button(ghostty_surface_t,
